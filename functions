@@ -1,0 +1,223 @@
+<?php
+/**
+ * VAF Clinic Child - functions.php
+ * Refactored for Security & Clean Code.
+ */
+
+if ( ! defined( 'ABSPATH' ) ) { exit; }
+
+/* ---------------------------------------------------------------------------
+ * 1. ENQUEUE ASSETS & DATA PASSING
+ * --------------------------------------------------------------------------- */
+function vaf_enqueue_assets() {
+    $ver = wp_get_theme()->get('Version');
+    
+    // Child Styles
+    wp_enqueue_style('vaf-child-style', get_stylesheet_directory_uri() . '/assets/css/custom.css', array('generate-style'), $ver);
+
+    // Scripts
+    wp_enqueue_script('vaf-custom', get_stylesheet_directory_uri() . '/assets/js/custom.js', array('jquery'), $ver, true);
+
+    // Tentukan URL halaman detail secara dinamis agar tidak hardcode di JS
+    // Asumsi: Anda akan membuat page dengan slug 'booking-detail'
+    $detail_page = get_page_by_path('booking-detail');
+    $detail_url  = $detail_page ? get_permalink($detail_page->ID) : home_url('/booking-detail');
+
+    wp_localize_script( 'vaf-custom', 'vafData', array(
+        'ajaxUrl'       => admin_url( 'admin-ajax.php' ),
+        'siteUrl'       => get_site_url(),
+        'detailPageUrl' => $detail_url, // <-- Passing URL yang benar ke JS
+        'nonce'         => wp_create_nonce('wp_rest'),
+    ));
+}
+add_action( 'wp_enqueue_scripts', 'vaf_enqueue_assets' );
+
+/* ---------------------------------------------------------------------------
+ * 2. CPT REGISTRATION
+ * --------------------------------------------------------------------------- */
+add_action('init', function() {
+    register_post_type('vaf_booking', array(
+        'label' => 'Bookings',
+        'public' => false, // Tetap false agar tidak bentrok dengan halaman page biasa
+        'show_ui' => true,
+        'menu_position' => 25,
+        'supports' => array('title','editor','custom-fields'),
+        'show_in_rest' => true,
+    ));
+});
+
+/* ---------------------------------------------------------------------------
+ * 3. SHORTCODES (View Layer)
+ * --------------------------------------------------------------------------- */
+// Shortcode 1: [vaf_account] untuk List Booking
+add_shortcode('vaf_account', function() {
+    if (!is_user_logged_in()) {
+        return '<p>Silakan login untuk melihat booking Anda.</p>' . wp_login_form(array('echo'=>false));
+    }
+    return '<div id="vaf-account"></div>'; 
+});
+
+// Shortcode 2: [vaf_booking_detail] untuk Halaman Detail
+// Letakkan shortcode ini di halaman "Booking Detail"
+add_shortcode('vaf_booking_detail', function() {
+    if (!is_user_logged_in()) {
+        return '<p>Akses ditolak. Silakan login.</p>';
+    }
+    // Div ini yang akan di-inject oleh Part B di custom.js
+    return '<div id="vaf-booking-detail"></div>'; 
+});
+
+/* ---------------------------------------------------------------------------
+ * 4. REST API (Logic & Security Layer)
+ * --------------------------------------------------------------------------- */
+add_action('rest_api_init', function () {
+    // GET List: /vaf/v1/bookings
+    register_rest_route('vaf/v1', '/bookings', array(
+        'methods'  => 'GET',
+        'callback' => 'vaf_api_list_bookings',
+        'permission_callback' => function() { return is_user_logged_in(); }
+    ));
+
+    // GET Single: /vaf/v1/booking/<id>
+    register_rest_route('vaf/v1', '/booking/(?P<id>\d+)', array(
+        'methods'  => 'GET',
+        'callback' => 'vaf_api_get_booking',
+        'permission_callback' => function() { return is_user_logged_in(); }
+    ));
+});
+
+add_action('rest_api_init', function() {
+   register_rest_route('vaf/v1', '/lead', array(
+       'methods' => 'POST', // atau WP_REST_Server::CREATABLE
+       'callback' => 'vaf_receive_lead',
+       'permission_callback' => '__return_true',
+   ));
+});
+
+// Callback: List Bookings (SMART ROLE CHECK)
+function vaf_api_list_bookings($request) {
+    $current_user_id = get_current_user_id();
+
+    $args = array(
+        'post_type'      => 'vaf_booking',
+        'post_status'    => array('publish', 'pending'), 
+        'posts_per_page' => 50, // Admin mungkin butuh lihat lebih banyak
+        'orderby'        => 'date',
+        'order'          => 'DESC',
+    );
+
+    // LOGIC PERAN:
+    // Jika BUKAN Admin, paksa filter berdasarkan user_id.
+    // Jika Admin, filter ini dilewati (sehingga muncul semua).
+    if (!current_user_can('manage_options')) {
+        $args['meta_key']   = 'user_id';
+        $args['meta_value'] = $current_user_id;
+    }
+
+    $query = new WP_Query($args);
+
+    $out = array();
+    foreach ($query->posts as $p) {
+        // Ambil data user pemilik booking untuk info tambahan Admin
+        $owner_id = get_post_meta($p->ID, 'user_id', true);
+        $owner_name = $owner_id ? get_the_author_meta('display_name', $owner_id) : 'Guest/Admin';
+
+        $out[] = array(
+            'id'        => $p->ID,
+            'title'     => $p->post_title, // Nama Pasien
+            'treatment' => get_post_meta($p->ID, 'treatment', true),
+            'phone'     => get_post_meta($p->ID, 'phone', true),
+            'status'    => get_post_meta($p->ID, 'status', true) ?: 'new',
+            'date'      => get_the_date('d M Y', $p->ID),
+            'is_mine'   => ($owner_id == $current_user_id), // Flag helper jika perlu styling beda
+        );
+    }
+    return rest_ensure_response($out);
+}
+
+// Callback: Single Booking (SECURED)
+function vaf_api_get_booking($request) {
+    $booking_id = intval($request['id']);
+    $post = get_post($booking_id);
+
+    if (!$post || $post->post_type !== 'vaf_booking') {
+        return new WP_Error('not_found', 'Booking tidak ditemukan', array('status' => 404));
+    }
+
+    // Security Check: Pastikan user yang login adalah pemilik booking
+    $owner_id = intval(get_post_meta($booking_id, 'user_id', true));
+    if ($owner_id !== get_current_user_id() && !current_user_can('manage_options')) {
+        return new WP_Error('forbidden', 'Anda tidak berhak melihat data ini', array('status' => 403));
+    }
+
+    $detail = array(
+        'id'       => $booking_id,
+        'title'    => $post->post_title,
+        'content'  => apply_filters('the_content', $post->post_content),
+        'status'   => get_post_meta($booking_id, 'status', true) ?: 'new',
+        'date'     => get_the_date('d F Y H:i', $booking_id),
+        'meta'     => array(
+            'treatment' => get_post_meta($booking_id, 'treatment', true),
+            'phone'     => get_post_meta($booking_id, 'phone', true),
+        )
+    );
+
+    return rest_ensure_response($detail);
+}
+
+/**
+ * Kirim Notifikasi Email saat Booking dibuat (Versi WP Mail SMTP)
+ *
+ * @param int $post_id ID dari Booking Post
+ */
+function vaf_send_booking_notification($post_id) {
+    
+    // 1. Ambil Data
+    $email = get_post_meta($post_id, 'email', true);
+    $name  = get_the_title($post_id);
+    $token = get_post_meta($post_id, 'booking_token', true); // Pastikan token sudah dibuat
+    $treatment = get_post_meta($post_id, 'treatment', true);
+
+    // Validasi basic
+    if (!$email || !is_email($email)) return;
+
+    // 2. Susun Link & Konten
+    $detail_url = home_url('/booking-detail/') . '?id=' . $post_id . '&token=' . $token;
+
+    $subject = "Konfirmasi Booking #{$post_id} - VAF Clinic";
+    
+    $message  = "<h2>Halo, {$name}</h2>";
+    $message .= "<p>Terima kasih sudah booking di VAF Clinic.</p>";
+    $message .= "<ul>";
+    $message .= "<li><strong>Treatment:</strong> {$treatment}</li>";
+    $message .= "<li><strong>Tanggal:</strong> " . get_the_date('d M Y', $post_id) . "</li>";
+    $message .= "</ul>";
+    $message .= "<p>Klik link di bawah untuk melihat detail booking Anda:</p>";
+    $message .= "<p><a href='{$detail_url}' style='background:#0f766e;color:#white;padding:10px;border-radius:5px;text-decoration:none;'>Lihat Booking Saya</a></p>";
+    $message .= "<p><small>Jika tombol tidak berfungsi, buka link ini: {$detail_url}</small></p>";
+
+    // 3. Set Header agar format HTML terbaca (bukan text biasa)
+    $headers = array('Content-Type: text/html; charset=UTF-8');
+
+    // 4. Kirim menggunakan wp_mail()
+    // WP Mail SMTP + Brevo akan otomatis menangani pengiriman ini.
+    wp_mail($email, $subject, $message, $headers);
+}
+
+// Hook ke save_post agar otomatis kirim saat booking baru dibuat
+add_action('save_post_vaf_booking', function($post_id, $post, $update) {
+    // Hindari autosave & revisi
+    if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
+    if ($post->post_status !== 'publish') return;
+
+    // Cek flag agar tidak kirim email berkali-kali saat edit
+    $is_sent = get_post_meta($post_id, '_vaf_email_sent', true);
+    if ($is_sent) return;
+
+    // Jalankan pengiriman
+    vaf_send_booking_notification($post_id);
+
+    // Tandai sudah terkirim
+    update_post_meta($post_id, '_vaf_email_sent', time());
+
+}, 10, 3);
